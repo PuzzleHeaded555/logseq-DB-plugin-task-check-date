@@ -1,6 +1,6 @@
 {
   "name": "logseq-plugin-task-check-date",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Plugin enables adding 'completed' property to task upon checking",
   "author": "Dmitrii Dushkin (https://github.com/DimitryDushkin)",
   "license": "MIT",

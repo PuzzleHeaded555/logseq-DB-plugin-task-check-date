@@ -39,6 +39,24 @@ const SETTINGS_SCHEMA: SettingSchemaDesc[] = [
     type: "string",
   },
   {
+    default: "date",
+    description:
+      "DB graphs only. 'date' links the completed property to the journal page of that day. 'datetime' stores the exact date and time in one value, which sorts and filters precisely in tables (the separate time property is then usually unnecessary). Only applies to a property that has no values yet.",
+    title: "Completed property type (DB graphs)",
+    key: "completedDateType",
+    type: "enum",
+    enumChoices: ["date", "datetime"],
+    enumPicker: "select",
+  },
+  {
+    default: true,
+    description:
+      "DB graphs only. Adds the completed property (and time property, if enabled) to the #Task tag so it shows as a column in the #Task table. It stays hidden on tasks that aren't completed.",
+    title: "Show as a column on #Task",
+    key: "addToTaskTag",
+    type: "boolean",
+  },
+  {
     default: false,
     description: "Include time when completing tasks.",
     title: "Include time?",
@@ -68,6 +86,8 @@ type Settings = {
   includeDate: boolean;
   completedDateProperty: string;
   includeTime: boolean;
+  completedDateType: "date" | "datetime";
+  addToTaskTag: boolean;
   completedTimeProperty: string;
   timeFormat: string;
 };
@@ -146,74 +166,243 @@ async function handleFileGraphChange(blocks: BlockEntity[]) {
 // DB graphs
 // ---------------------------------------------------------------------------
 
-type DbProperty = { key: string; ident: string };
+type DbProperty = {
+  key: string;
+  /** Datascript ident, e.g. ":plugin.property.sppzszglx/completed". */
+  ident: string;
+  /** Property type, e.g. "date", "datetime", "default". */
+  type: string;
+};
 
 let dbDateProperty: DbProperty | null = null;
 let dbTimeProperty: DbProperty | null = null;
 
-/** Returns the property's datascript ident, e.g. ":plugin.property.x/completed". */
+const TASK_TAG = "logseq.class/Task";
+const HIDE_EMPTY = "logseq.property/hide-empty-value";
+
+const toIdent = (ident: string) => (ident.startsWith(":") ? ident : `:${ident}`);
+
+/** yyyyMMdd number, the format of :block/journal-day. */
+const journalDay = (date: Date | number) =>
+  Number(dayjs(date).format("YYYYMMDD"));
+
+const toDbProperty = (key: string, entity: any): DbProperty | null =>
+  entity?.ident
+    ? { key, ident: toIdent(String(entity.ident)), type: String(entity.type ?? "default") }
+    : null;
+
+/**
+ * Finds the property, creating it (or fixing its type while it is still
+ * unused) as needed. A qualified name such as "user.property/completed" points
+ * at an existing property – handy for graphs converted from file graphs – and
+ * is used as-is.
+ */
 async function ensureDbProperty(
   key: string,
-  type: "date" | "default"
+  wantedType: "date" | "datetime" | "default",
+  create: boolean
 ): Promise<DbProperty | null> {
   if (!key) {
     return null;
   }
+  const qualified = key.includes("/");
   try {
-    // A qualified name (e.g. "user.property/completed") points at an existing
-    // property – useful for graphs migrated from the file version.
-    let property = await logseq.Editor.getProperty(key);
-    if (!property && !key.includes("/")) {
+    let entity = await logseq.Editor.getProperty(key);
+    if (!entity && create && !qualified) {
       await logseq.Editor.upsertProperty(
         key,
-        { type, cardinality: "one", public: true },
+        { type: wantedType, cardinality: "one", public: true },
         { name: key }
       );
-      property = await logseq.Editor.getProperty(key);
+      entity = await logseq.Editor.getProperty(key);
+    } else if (entity && create && !qualified && entity.type !== wantedType) {
+      const currentType = entity.type;
+      try {
+        // Only succeeds while no block uses the property yet.
+        await logseq.Editor.upsertProperty(key, { type: wantedType });
+        entity = await logseq.Editor.getProperty(key);
+      } catch (e) {
+        await logseq.UI.showMsg(
+          `Task completion: property "${key}" already has values of type "${currentType}", so it can't become "${wantedType}". ` +
+            `Keeping "${currentType}". Pick a different property name in the settings to switch.`,
+          "warning",
+          { timeout: 10000 }
+        );
+      }
     }
-    const ident = property?.ident;
-    if (!ident) {
-      console.warn(`[task-completion] property "${key}" not found`);
-      return null;
-    }
-    return { key, ident: ident.startsWith(":") ? ident : `:${ident}` };
+    return toDbProperty(key, entity);
   } catch (e) {
     console.error(`[task-completion] failed to set up property "${key}"`, e);
     return null;
   }
 }
 
+/** Shows the property as a column of the #Task table, hidden on tasks when empty. */
+async function addToTaskTag(property: DbProperty | null) {
+  if (!property || property.ident.startsWith(":logseq.")) {
+    return;
+  }
+  try {
+    const already = await logseq.DB.datascriptQuery(
+      `[:find ?p .
+        :where
+        [?t :db/ident :logseq.class/Task]
+        [?t :logseq.property.class/properties ?p]
+        [?p :db/ident ${property.ident}]]`
+    );
+    if (already) {
+      return;
+    }
+    if (!property.key.includes("/")) {
+      // Otherwise every task would show an empty field for the property.
+      await logseq.Editor.upsertProperty(property.key, {}, {
+        properties: { [HIDE_EMPTY]: true },
+      } as any);
+    }
+    const tag = await logseq.Editor.getTag(TASK_TAG);
+    if (tag) {
+      await logseq.Editor.addTagProperty(tag.uuid, property.ident.slice(1));
+    }
+  } catch (e) {
+    console.error("[task-completion] failed to add property to #Task", e);
+  }
+}
+
 async function setupDbProperties() {
   const settings = getSettings();
-  dbDateProperty = await ensureDbProperty(settings.completedDateProperty, "date");
-  dbTimeProperty = settings.includeTime
-    ? await ensureDbProperty(settings.completedTimeProperty, "default")
-    : await existingDbProperty(settings.completedTimeProperty);
-}
+  const dateType = settings.completedDateType === "datetime" ? "datetime" : "date";
+  dbDateProperty = await ensureDbProperty(
+    settings.completedDateProperty,
+    dateType,
+    Boolean(settings.includeDate)
+  );
+  dbTimeProperty = await ensureDbProperty(
+    settings.completedTimeProperty,
+    "default",
+    Boolean(settings.includeTime)
+  );
 
-async function existingDbProperty(key: string): Promise<DbProperty | null> {
-  if (!key) return null;
-  const property = await logseq.Editor.getProperty(key);
-  const ident = property?.ident;
-  return ident ? { key, ident: ident.startsWith(":") ? ident : `:${ident}` } : null;
-}
-
-async function blockHasProperty(blockId: number, property: DbProperty | null) {
-  if (!property) {
-    return false;
+  for (const property of [dbDateProperty, dbTimeProperty]) {
+    if (property && !["date", "datetime", "node", "default"].includes(property.type)) {
+      console.warn(`[task-completion] unsupported type "${property.type}" for "${property.key}"`);
+    }
   }
-  const result = await logseq.DB.datascriptQuery(
+
+  if (settings.addToTaskTag) {
+    if (settings.includeDate) await addToTaskTag(dbDateProperty);
+    if (settings.includeTime) await addToTaskTag(dbTimeProperty);
+  }
+}
+
+async function readBlockValue(blockId: number, property: DbProperty | null) {
+  if (!property) {
+    return null;
+  }
+  const value = await logseq.DB.datascriptQuery(
     `[:find ?v . :in $ ?b :where [?b ${property.ident} ?v]]`,
     blockId
   );
-  return result !== null && result !== undefined;
+  return value ?? null;
 }
 
-async function getTodayJournalId(): Promise<number | null> {
-  const today =
-    (await logseq.Editor.getTodayPage()) ??
-    (await logseq.Editor.createJournalPage(new Date()));
-  return today?.id ?? null;
+/** Journal day (yyyyMMdd) a date/node property points to. */
+async function getPropertyJournalDay(blockId: number, property: DbProperty) {
+  return logseq.DB.datascriptQuery<number | null>(
+    `[:find ?day . :in $ ?b :where [?b ${property.ident} ?p] [?p :block/journal-day ?day]]`,
+    blockId
+  );
+}
+
+async function getJournalId(date: Date): Promise<number | null> {
+  const existing = await logseq.DB.datascriptQuery<number | null>(
+    `[:find ?p . :in $ ?day :where [?p :block/journal-day ?day]]`,
+    journalDay(date)
+  );
+  if (existing) {
+    return existing;
+  }
+  const page = await logseq.Editor.createJournalPage(date);
+  return page?.id ?? null;
+}
+
+/** Writes the completion moment into the date (or datetime) and time properties. */
+async function writeCompletion(uuid: string, when: Date, opts: { date: boolean; time: boolean }) {
+  const settings = getSettings();
+  if (opts.date && dbDateProperty) {
+    if (dbDateProperty.type === "datetime") {
+      await logseq.Editor.upsertBlockProperty(uuid, dbDateProperty.key, when.getTime());
+    } else if (dbDateProperty.type === "date" || dbDateProperty.type === "node") {
+      const journalId = await getJournalId(when);
+      if (journalId) {
+        await logseq.Editor.upsertBlockProperty(uuid, dbDateProperty.key, journalId, {
+          entityId: true,
+        });
+      }
+    } else {
+      const title = getDateForPage(when, await getPreferredDateFormat());
+      await logseq.Editor.upsertBlockProperty(uuid, dbDateProperty.key, title);
+    }
+  }
+  if (opts.time && dbTimeProperty) {
+    await logseq.Editor.upsertBlockProperty(
+      uuid,
+      dbTimeProperty.key,
+      dayjs(when).format(settings.timeFormat)
+    );
+  }
+}
+
+/**
+ * Repeating tasks never stay Done: Logseq moves the scheduled/deadline date
+ * forward and sets the status back to Todo in the same transaction. The Done
+ * still lands in the status history, so we read the latest one from there and
+ * keep it as the task's "last completed" date.
+ */
+async function handleRepeatingTask(
+  uuid: string,
+  blockId: number,
+  completeStatuses: Set<string>
+) {
+  const settings = getSettings();
+  const history: Array<[number, string]> =
+    (await logseq.DB.datascriptQuery(
+      `[:find ?ts ?status
+        :in $ ?b
+        :where
+        [?h :logseq.property.history/block ?b]
+        [?h :logseq.property.history/property ?p]
+        [?p :db/ident :logseq.property/status]
+        [?h :logseq.property.history/ref-value ?v]
+        [?v :block/title ?status]
+        [?h :block/created-at ?ts]]`,
+      blockId
+    )) ?? [];
+
+  const lastDone = history
+    .filter(([, status]) => completeStatuses.has(normalizeStatus(status)))
+    .reduce((max, [ts]) => Math.max(max, Number(ts)), 0);
+  if (!lastDone) {
+    return;
+  }
+
+  let needsUpdate = false;
+  if (settings.includeDate && dbDateProperty) {
+    if (dbDateProperty.type === "datetime") {
+      needsUpdate = Number(await readBlockValue(blockId, dbDateProperty)) < lastDone;
+    } else if (dbDateProperty.type === "date" || dbDateProperty.type === "node") {
+      const day = await getPropertyJournalDay(blockId, dbDateProperty);
+      needsUpdate = !day || day < journalDay(lastDone);
+    }
+  } else if (settings.includeTime && dbTimeProperty) {
+    // Only the time is tracked: set it if it's missing.
+    needsUpdate = (await readBlockValue(blockId, dbTimeProperty)) === null;
+  }
+  if (needsUpdate) {
+    await writeCompletion(uuid, new Date(lastDone), {
+      date: settings.includeDate,
+      time: settings.includeTime,
+    });
+  }
 }
 
 // Blocks we are currently updating; our own writes trigger onChanged again.
@@ -235,14 +424,15 @@ async function handleDbGraphChange(blocks: BlockEntity[]) {
   }
 
   const uuidLiterals = uuids.map((uuid) => `#uuid "${uuid}"`).join(" ");
-  const tasks: Array<[string, string, number]> =
+  const tasks: Array<[string, string, number, boolean]> =
     (await logseq.DB.datascriptQuery(
-      `[:find ?uuid ?status ?b
+      `[:find ?uuid ?status ?b ?repeated
         :where
         [(ground [${uuidLiterals}]) [?uuid ...]]
         [?b :block/uuid ?uuid]
         [?b :logseq.property/status ?s]
-        [?s :block/title ?status]]`
+        [?s :block/title ?status]
+        [(get-else $ ?b :logseq.property.repeat/repeated? false) ?repeated]]`
     )) ?? [];
   if (!tasks.length) {
     return;
@@ -253,35 +443,26 @@ async function handleDbGraphChange(blocks: BlockEntity[]) {
     splitList(settings.taskMarkersComplete).map(normalizeStatus)
   );
 
-  for (const [rawUuid, status, blockId] of tasks) {
+  for (const [rawUuid, status, blockId, repeated] of tasks) {
     const uuid = String(rawUuid);
     if (inFlight.has(uuid)) {
       continue;
     }
     inFlight.add(uuid);
     try {
-      const hasDate = await blockHasProperty(blockId, dbDateProperty);
-      const hasTime = await blockHasProperty(blockId, dbTimeProperty);
+      if (repeated === true) {
+        await handleRepeatingTask(uuid, blockId, completeStatuses);
+        continue;
+      }
+
+      const hasDate = (await readBlockValue(blockId, dbDateProperty)) !== null;
+      const hasTime = (await readBlockValue(blockId, dbTimeProperty)) !== null;
 
       if (completeStatuses.has(normalizeStatus(status))) {
-        if (!hasDate && settings.includeDate && dbDateProperty) {
-          const journalId = await getTodayJournalId();
-          if (journalId) {
-            await logseq.Editor.upsertBlockProperty(
-              uuid,
-              dbDateProperty.key,
-              journalId,
-              { entityId: true }
-            );
-          }
-        }
-        if (!hasTime && settings.includeTime && dbTimeProperty) {
-          await logseq.Editor.upsertBlockProperty(
-            uuid,
-            dbTimeProperty.key,
-            dayjs().format(settings.timeFormat)
-          );
-        }
+        await writeCompletion(uuid, new Date(), {
+          date: !hasDate && settings.includeDate,
+          time: !hasTime && settings.includeTime,
+        });
       } else {
         if (hasDate && dbDateProperty) {
           await logseq.Editor.removeBlockProperty(uuid, dbDateProperty.key);
@@ -298,59 +479,47 @@ async function handleDbGraphChange(blocks: BlockEntity[]) {
   }
 }
 
+/**
+ * Inserts a Query block with an advanced (datalog) query. It uses relative
+ * inputs, so it always shows the last 7 days rather than a fixed week.
+ */
 async function insertDbWeeklyQuery(block: BlockEntity) {
-  if (!dbDateProperty) {
+  const property = dbDateProperty;
+  if (!property || !["date", "node", "datetime"].includes(property.type)) {
     await logseq.UI.showMsg(
-      "Task completion: completed date property is not configured.",
+      "Task completion: the completed date property isn't set up (enable \"Include date?\").",
       "warning"
     );
     return;
   }
 
-  const today = dayjs();
-  const days: number[] = [];
-  for (let i = 1; i <= 7; i++) {
-    days.push(Number(today.subtract(i, "day").format("YYYYMMDD")));
-  }
-  // Use the real journal page titles so the query matches whatever date
-  // format the graph uses.
-  const titles: string[] =
-    (await logseq.DB.datascriptQuery(
-      `[:find [?title ...]
-        :in $ [?day ...]
-        :where [?p :block/journal-day ?day] [?p :block/title ?title]]`,
-      days
-    )) ?? [];
+  const where =
+    property.type === "datetime"
+      ? `[?b ${property.ident} ?ts]
+         [(>= ?ts ?start)]
+         [(< ?ts ?end)]`
+      : `[?b ${property.ident} ?d]
+         [?d :block/journal-day ?day]
+         [(>= ?day ?start)]
+         [(<= ?day ?end)]`;
+  const inputs =
+    property.type === "datetime" ? "[:-7d-start :start-of-today-ms]" : "[:-7d :-1d]";
 
-  if (!titles.length) {
-    await logseq.UI.showMsg("No journal pages found for the past week.");
-    return;
-  }
+  const query = `{:title "Tasks completed in the past 7 days"
+ :query [:find (pull ?b [*])
+         :in $ ?start ?end
+         :where
+         ${where}]
+ :inputs ${inputs}}`;
 
-  const query = `(or ${titles
-    .map((title) => `(property ${dbDateProperty!.ident} [[${title}]])`)
-    .join(" ")})`;
-
-  const header = await logseq.Editor.insertBlock(
-    block.uuid,
-    "Tasks completed last week",
-    { before: true }
-  );
-  if (!header) {
-    return;
-  }
-  const queryBlock = await logseq.Editor.insertBlock(header.uuid, "", {
-    sibling: false,
+  const queryBlock = await logseq.Editor.insertBlock(block.uuid, "Tasks completed last week", {
+    before: true,
   });
   if (!queryBlock) {
     return;
   }
   await logseq.Editor.addBlockTag(queryBlock.uuid, "logseq.class/Query");
-  await logseq.Editor.upsertBlockProperty(
-    queryBlock.uuid,
-    "logseq.property/query",
-    query
-  );
+  await logseq.Editor.upsertBlockProperty(queryBlock.uuid, "logseq.property/query", query);
 }
 
 async function insertFileWeeklyQuery(block: BlockEntity) {
